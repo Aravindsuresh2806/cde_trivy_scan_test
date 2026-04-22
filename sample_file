@@ -1,0 +1,1350 @@
+import time
+import os
+import io
+import cv2
+import ftplib
+import base64
+import requests
+import json
+import importlib.util
+import pandas as pd
+from pathlib import Path
+from dateutil import parser
+from datetime import datetime
+from PIL import Image
+from common_helper import generate_log_json
+
+# from tensorflow.keras.optimizers import *  # noqa
+try:
+    from data_extraction import DocumentProcessing
+except ImportError:
+    DocumentProcessing = None
+
+from pre_processing import DocumentPreProcessing, correct_skew
+from ocr_pipeline import OcrPipeline
+from common_helper import program_execution_time
+from common_helper import rename_duplicate_documet
+from common_helper import print_logs
+from common_helper import save_document_result, update_document_result
+
+import onnxruntime
+import shutil
+from config import BACKEND_API_ENDPOINT
+from config import BATCH_ARTIFACTS_S3_BUCKET
+from config import PROCESS_ASSETS_S3_BUCKET
+from config import DOCUMENT_TEMPLATE_FOLDER
+from config import SAVE_YOLO_MODEL_PATH
+from config import DEFAULT_MODEL_NAME  # noqa
+from config import API_TOKEN, SCHEMA
+from config import MAX_RESULTS
+from zipfile import ZipFile
+from common_helper import connect_aws_s3, connect_s3_resource
+from common_helper import page_number
+from natsort import natsorted
+from config import (
+    DEFAULT_TABLE_EXTRACTION_MODEL_NAME,
+    DEFAULT_TABLE_EXTRACTION_LABELFILE_NAME,
+)
+#from super_gradients.training import models
+try:
+    from predict import model_label_conversion
+except ImportError:
+    model_label_conversion = None
+
+
+os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
+
+
+class BatchProcessing:
+    print("[INIT] Initializing BatchProcessing class...")
+    def __init__(self, batch, batch_type):
+        # set batch_id and process_id
+        self.batch = batch
+        self.batch_type = batch_type
+        self.batch_process = self.batch.get("process", {})
+        self.process_cnn_models = {}
+        self.s3_client = connect_aws_s3()
+        self.s3_resource = connect_s3_resource()
+        self.batch_valid_documents = {}
+        self.documents_path = []
+        self.documents_status = []
+        self.document_page_count = []
+        self.classification_result = {}
+        # define API logs
+        # define custom extraction models
+        self.extraction_models = {}
+        self.previous_page_prediction = {}
+        self.previous_page_mapping_data = {}
+
+    def get_yolo_trained_models(self, process_id):
+        try:
+            file_names = ["ai_model.pth", "labels.txt"]
+            for file_name in file_names:
+                s3_key = os.path.join(
+                    SCHEMA, str(process_id), "reinforcement_model", file_name
+                )
+                response = self.s3_client.list_objects_v2(
+                    Bucket=PROCESS_ASSETS_S3_BUCKET, Prefix=s3_key
+                )
+                # The object exist.
+                if "Contents" in response:
+                    # create log path folder in tmp forlder
+                    if not os.path.exists("/tmp/trained_yolo"):
+                        os.makedirs("/tmp/trained_yolo")
+                    # download model weight file to tmp
+                    tmp_path = os.path.join("/tmp", "trained_yolo", file_name)
+                    if not os.path.exists(tmp_path):
+                        print("DOWNLOADING ::: ", tmp_path)
+                        self.s3_client.download_file(
+                            Bucket=PROCESS_ASSETS_S3_BUCKET,
+                            Key=s3_key,
+                            Filename=tmp_path,
+                        )
+                # The object does not exist
+                else:
+                    print("FILE NOT FOUND :: ", file_name)
+            return True
+        except Exception as e:
+            print("get_yolo_trained_models ::: Exception ::: ", e)
+        return False
+
+    # update batch information
+    def update_batch_data(self, request_data):
+        url = os.path.join(BACKEND_API_ENDPOINT, "document/batch/save")
+        response = requests.Session().post(
+            url=url,
+            headers={"Authorization": "Token {}".format(API_TOKEN)},
+            json=request_data,
+            timeout=30,
+        )
+        if response.status_code == 200:
+            return response.json()
+
+        return {}
+
+    # remove tmp batch documents after processing
+    def remove_batch_tmp_documents(self):
+        documents = []
+        if len(self.batch_valid_documents) > 0:
+            for doc_name, _ in self.batch_valid_documents.items():
+                documents.append(doc_name)
+        elif len(self.documents_path) > 0:
+            for document in self.documents_path:
+                doc_name = os.path.basename(document)
+                documents.append(doc_name)
+
+        # remove tmp document request
+        if len(documents) > 0:
+            data = {
+                "process_id": int(self.batch_process.get("id")),
+                "batch_id": int(self.batch.get("id")),
+                "documents": documents,
+            }
+            url = os.path.join(BACKEND_API_ENDPOINT, "document/temp_batch/delete")
+            response = requests.Session().post(
+                url=url,
+                headers={"Authorization": "Token {}".format(API_TOKEN)},
+                json=data,
+                timeout=30,
+            )
+            if response.status_code == 200:
+                return response.json()
+
+        return {}
+
+    # get tmp batch documents to avoid duplicate processing
+    def get_process_tmp_documents(self):
+        url = os.path.join(
+            BACKEND_API_ENDPOINT,
+            "document/temp_batch",
+            str(self.batch_process.get("id")),
+        )
+        response = requests.Session().get(
+            url=url, headers={"Authorization": "Token {}".format(API_TOKEN)}, timeout=30
+        )
+        if response.status_code == 200:
+            return response.json()
+
+        return []
+
+    # get documents for extraction processing if classification submitted
+    def get_extraction_documents(self):
+        print("Fetching documents for extraction processing...")
+        url = os.path.join(
+            BACKEND_API_ENDPOINT,
+            "document/extraction",
+            str(self.batch_process.get("id")),
+            str(self.batch.get("batch_sequence_id")),
+        )
+        print("API URL: ", url)
+        response = requests.Session().get(
+            url=url, headers={"Authorization": "Token {}".format(API_TOKEN)}, timeout=30
+        )
+        print("API Response Status Code: ", response.status_code)
+        print("API Response: ", response.json())
+        if response.status_code == 200:
+            return response.json()
+
+        return []
+
+    # get list of extraction pending documents of this batch after this processing
+    def get_extraction_pending_documents(self):
+        url = os.path.join(
+            BACKEND_API_ENDPOINT,
+            "document/batch/extraction/pending",
+            str(self.batch_process.get("id")),
+            str(self.batch.get("batch_sequence_id")),
+        )
+        response = requests.Session().get(
+            url=url, headers={"Authorization": "Token {}".format(API_TOKEN)}, timeout=30
+        )
+        if response.status_code == 200:
+            return response.json()
+
+        return []
+
+    # save tmp batch document to avoid duplicate processing
+    def save_tmp_batch_document(self, filename, file_time):
+        data = {
+            "process_id": int(self.batch_process.get("id")),
+            "batch_id": int(self.batch.get("id")),
+            "document_name": filename,
+            "document_date": file_time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        url = os.path.join(BACKEND_API_ENDPOINT, "document/temp_batch/save")
+        response = requests.Session().post(
+            url=url,
+            headers={"Authorization": "Token {}".format(API_TOKEN)},
+            json=data,
+            timeout=30,
+        )
+        if response.status_code == 200:
+            return response.json()
+
+        return {}
+
+    def upload_to_s3(self, s3_path, source, source_document=False):
+        try:
+            self.s3_client.upload_file(s3_path, BATCH_ARTIFACTS_S3_BUCKET, source)
+            if source_document:
+                tags = [
+                    {"Key": "delete", "Value": "yes"},
+                ]
+                self.s3_client.put_object_tagging(
+                    Bucket=BATCH_ARTIFACTS_S3_BUCKET,
+                    Key=source,
+                    Tagging={"TagSet": tags},
+                )
+        except Exception as e:
+            print("S3 Artifacts Upload Error: ", e)
+
+    def download_batch_documents_ftp(self):
+        try:
+            # get import source connection details
+            host = self.batch.get("import_source").get("hostname")
+            user = self.batch.get("import_source").get("username")
+            passwd = self.batch.get("import_source").get("password")
+            batch_last_executed = self.batch.get("last_modified_batch", 0)
+            batch_last_executed = datetime.utcfromtimestamp(batch_last_executed)
+
+            # connect to the FTP server
+            ftp = ftplib.FTP(timeout=60)
+            ftp.set_debuglevel(2)
+            ftp.connect(host, 21)
+            ftp.login(user, base64.b64decode(passwd).decode("utf-8"))
+
+            # get process tmp documents which already under processing to avoid duplicate
+            process_tmp_documents = {}
+            for tmp_document in self.get_process_tmp_documents():
+                process_tmp_documents[tmp_document["document_name"]] = (
+                    datetime.strptime(
+                        tmp_document["document_date"], "%Y-%m-%d %H:%M:%S"
+                    )
+                )
+
+            # create batch folder in tmp
+            tmp_path = os.path.join("/tmp", str(self.batch.get("batch_sequence_id")))
+            os.mkdir(tmp_path)
+
+            # change directory to import path and get documents list
+            for import_path in eval(self.batch.get("import_source").get("import_path")):
+                try:
+                    # change FTP directory according to import path
+                    ftp.cwd(import_path)
+                    ftp.pwd()
+                    ftp_files = []
+                    ftp.retrlines("LIST", ftp_files.append)
+                    for ftp_file in ftp_files:
+                        # check if valid allowed extension
+                        words = ftp_file.split(None, 8)
+                        filename = words[-1].lstrip()
+                        if filename.split(".")[-1].lower() in self.batch_process.get(
+                            "input_documents"
+                        ):
+                            """
+                            check file timestamp and pick only new ones for processing
+                            also check if same filename and file_datetime not exists
+                            in processing queue
+                            """
+                            timestamp = ftp.voidcmd("MDTM " + filename)[4:].strip()
+                            file_time = parser.parse(timestamp)
+                            if file_time > batch_last_executed and (
+                                filename not in process_tmp_documents
+                                or process_tmp_documents[filename] != file_time
+                            ):
+                                try:
+                                    # download the file for processing
+                                    file_path = os.path.join(tmp_path, filename)
+                                    with open(file_path, "wb") as f:
+                                        ftp.retrbinary(
+                                            "RETR " + filename, f.write, 8 * 1024
+                                        )
+
+                                        if self.documents_path:
+                                            file_name = os.path.splitext(file_path)[0]
+                                            # check if filename exist in document list
+                                            # than rename the file.
+                                            for document_path in self.documents_path:
+                                                if (
+                                                    file_name
+                                                    == os.path.splitext(document_path)[
+                                                        0
+                                                    ]
+                                                ):
+                                                    file_path = (
+                                                        rename_duplicate_documet(
+                                                            file_path
+                                                        )
+                                                    )
+
+                                        self.documents_path.append(file_path)
+                                        self.save_tmp_batch_document(
+                                            filename, file_time
+                                        )
+                                except Exception as e:
+                                    print("FTP Document Valid Check Error: ", e)
+
+                except Exception as e:
+                    print("FTP Document Valid Check Error: ", e)
+
+            # close FTP connection and check if any valid document found
+            ftp.quit()
+            if len(self.documents_path):
+                return {"batch_status": "success", "response_text": "success"}
+            else:
+                return {
+                    "batch_status": "failed",
+                    "response_text": "No valid document found for processing at input source.",
+                }
+        except Exception as e:
+            return {"batch_status": "failed", "response_text": str(e)}
+
+    def paginate_through_all_objects_s3_bucket(
+        self, bucket_name, prefix, page_size=None, starting_token=None
+    ):
+        try:
+            paginator = self.s3_client.get_paginator("list_objects")
+            response = paginator.paginate(
+                Bucket=bucket_name,
+                Prefix=prefix,
+                PaginationConfig={
+                    "PageSize": page_size,
+                    "StartingToken": starting_token,
+                },
+            )
+            return response
+        except Exception as e:
+            raise Exception(
+                "Unexpected error in paginate_through_all_objects_s3_bucket: "
+                + e.__str__()
+            )
+
+    def download_batch_zip_documents_s3(self):
+        # create tmp path
+        tmp_path = os.path.join("/tmp", str(self.batch.get("batch_sequence_id")))
+        os.mkdir(tmp_path)
+        try:
+            pagination_token = None
+            batch_id = str(self.batch.get("batch_sequence_id"))
+            process_id = str(self.batch_process.get("id"))
+            s3_directory = SCHEMA + "/" + process_id + "/" + batch_id
+            # get list of all the documents from aws
+            results = self.paginate_through_all_objects_s3_bucket(
+                BATCH_ARTIFACTS_S3_BUCKET, s3_directory, MAX_RESULTS, pagination_token
+            )
+            for page in results:
+                for object_key in page["Contents"]:
+                    batch_sequence_id = os.path.basename(
+                        os.path.dirname(object_key.get("Key"))
+                    )
+                    file_name, ext = os.path.splitext(object_key.get("Key"))
+                    # check file extension
+                    if (
+                        batch_sequence_id == batch_id
+                        and ext
+                        and ext.lower()
+                        in [
+                            ".zip",
+                            ".jpg",
+                            ".png",
+                            ".jpeg",
+                            ".pdf",
+                            ".tif",
+                        ]
+                    ):
+                        doc_name = os.path.basename(object_key.get("Key"))
+                        doc_path = os.path.join(tmp_path, doc_name)
+                        self.s3_client.download_file(
+                            Bucket=BATCH_ARTIFACTS_S3_BUCKET,
+                            Key=object_key.get("Key"),
+                            Filename=doc_path,
+                        )
+                        if ext and ext.lower() in [".zip"]:
+                            dirs = os.path.join(tmp_path, doc_name)
+                            zip_ref = ZipFile(dirs, "r")
+                            for member in zip_ref.namelist():
+                                filename = member.split("/")[
+                                    -1
+                                ]  # extract file name only
+                                full_filepath = os.path.join(tmp_path, filename)
+                                if filename:
+                                    source = zip_ref.open(member)
+                                    target = open(tmp_path + "/" + filename, "wb")
+                                    with source, target:
+                                        target.write(source.read())
+                                    self.save_tmp_batch_document(
+                                        filename, datetime.now()
+                                    )
+                                    self.documents_path.append(full_filepath)
+                            zip_ref.close()
+                            os.remove(dirs)
+                        else:
+                            self.save_tmp_batch_document(doc_name, datetime.now())
+                            self.documents_path.append(doc_path)
+        except Exception as e:
+            print("Error while downloading document from S3: ", e)
+
+    def download_batch_documents_s3(self):
+        print("Downloading batch documents from S3...")
+        # get documents for extraction
+        documents = self.get_extraction_documents()
+        # if len(documents) > 0:
+        print(f"Found {len(documents)} documents for extraction processing.")
+        # create tmp directory
+        tmp_path = os.path.join("/tmp", str(self.batch.get("batch_sequence_id")))
+        os.makedirs(tmp_path, exist_ok=True)        
+        # print(f"Created temporary directory: {tmp_path}")
+        for document in documents:
+            # print(f"Processing document: {document.get('file_name')}")
+            try:
+                # download documents from S3
+                batch_id = str(self.batch.get("batch_sequence_id"))
+                process_id = str(self.batch_process.get("id"))
+                doc_name = document.get("file_name")
+                s3_key = os.path.join(SCHEMA, process_id, batch_id, doc_name)
+                doc_path = os.path.join(tmp_path, doc_name)
+                _ = self.s3_client.download_file(
+                    Bucket=BATCH_ARTIFACTS_S3_BUCKET, Key=s3_key, Filename=doc_path
+                )
+                # # download all assets of same document
+                # bucket = self.s3_resource.Bucket(BATCH_ARTIFACTS_S3_BUCKET)
+                # s3_doc_dir = os.path.splitext(s3_key)[0]
+                # tmp_doc_dir = os.path.join(tmp_path, os.path.splitext(doc_name)[0])
+                # os.makedirs(tmp_doc_dir)
+                # for obj in bucket.objects.filter(Prefix=s3_doc_dir):
+                #     file_path = os.path.join(tmp_doc_dir, os.path.basename(obj.key))
+                #     bucket.download_file(obj.key, file_path)
+
+                # save valid document to tmp to avoid duplicate processing
+                self.save_tmp_batch_document(doc_name, datetime.now())
+                self.documents_path.append(doc_path)
+
+                # get classification result of document
+                if self.batch_process.get(
+                    "is_classification_model"
+                ).lower() == "yes" and document.get(
+                    "updated_classification_result"
+                ):
+                    self.classification_result[doc_name] = document.get(
+                        "updated_classification_result"
+                    )
+
+            except Exception as e:
+                print("Error while downloading document from S3: ", e)
+
+    def fetch_process_attributes(self):
+        attributes = {"key_value": {}, "line_item": {}}
+        try:
+            url = os.path.join(BACKEND_API_ENDPOINT, "process/api/attributes")
+            response = requests.Session().get(
+                url=url,
+                params={"process_id": self.batch_process.get("id")},
+                headers={"Authorization": "Token {}".format(API_TOKEN)},
+                timeout=30,
+            )
+            if response.status_code == 200:
+                data = response.json()
+                attributes["key_value"] = data["key_item_attributes"]
+                attributes["line_item"] = data["line_item_attributes"]
+        except Exception as e:
+            print("Attributes Extraction Error: ", e)
+
+        return attributes
+
+    def fetch_redaction_process_attributes(self):
+        attributes = {}
+        try:
+            url = os.path.join(BACKEND_API_ENDPOINT, "redaction/api/attributes")
+            response = requests.Session().get(
+                url=url,
+                params={"process_id": self.batch_process.get("id")},
+                headers={"Authorization": "Token {}".format(API_TOKEN)},
+                timeout=30,
+            )
+            if response.status_code == 200:
+                data = response.json()
+                attributes = data
+        except Exception as e:
+            print("Attributes Extraction Error: ", e)
+
+        return attributes
+
+    def upload_document_to_s3(self, document):
+        # upload document to S3 bucket
+        batch_id = str(self.batch.get("batch_sequence_id"))
+        process_id = str(self.batch_process.get("id"))
+        document_name = os.path.basename(document)
+        s3_key = os.path.join(SCHEMA, process_id, batch_id, document_name)
+        self.upload_to_s3(document, s3_key, source_document=True)
+
+        # upload document artifacts to S3 bucket
+        artifacts_path = document.replace(".", "_")
+        try:
+            for dirs, subdir, files in os.walk(artifacts_path):
+                for file in files:
+                    document = os.path.join(dirs, file)
+                    folder_name = dirs.split("/")[-1]
+                    if folder_name == "output":
+                        folder_name = "/".join(dirs.split("/")[-2:])
+                    s3_key = os.path.join(
+                        SCHEMA, process_id, batch_id, folder_name, file
+                    )
+                    self.upload_to_s3(document, s3_key)
+        except Exception as e:
+            print("upload_document_to_s3 :::", str(e))
+
+    def read_existing_ocr_output(self, document):
+        # load pages from s3 download
+        i = 0
+        page_documents = []
+        ocr_output_by_page = {}
+        valid_img_ext = [".jpg", ".png", ".jpeg"]
+        doc_dir = os.path.splitext(document)[0]
+        doc_assets = os.listdir(doc_dir)
+        doc_assets = sorted(
+            doc_assets, key=lambda x: int(os.path.splitext(x)[0].split("_")[-1])
+        )
+        for doc_asset in doc_assets:
+            page_name = os.path.splitext(doc_asset)[0]
+            page_ext = os.path.splitext(doc_asset)[-1]
+            if page_name not in page_documents and page_ext in valid_img_ext:
+                try:
+                    # read existing OCR output for particular page
+                    ocr_output_by_page[i] = {
+                        "words_by_line": json.load(
+                            open(os.path.join(doc_dir, page_name + ".json"), "rb")
+                        ),
+                        "words": json.load(
+                            open(os.path.join(doc_dir, page_name + ".json"), "rb")
+                        ),
+                    }
+                    page_documents.append(doc_asset)
+                    i += 1
+                except Exception as e:
+                    print("Read OCR text from classification result: ", str(e))
+
+        return page_documents, ocr_output_by_page
+
+    def yolo_model_load(self, yolo_model_path, device):
+        session = onnxruntime.InferenceSession(
+            yolo_model_path, providers=["CUDAExecutionProvider", "CPUExecutionProvider"]
+        )  # noqa
+        return session
+
+    def load_yolo_model_files(self):
+        """_summary_
+
+        Args:
+            json_file (_type_): _description_
+            img_path (_type_): _description_
+            file_name (_type_): _description_
+        """
+        load_table_model = None
+        model_arch = "yolo_nas_l"
+        yolo_model_path = None
+        device = "cpu"
+        try:
+            # check if the model files are downloaded at initilization
+            if self.layoutlm_trained_models is True:
+                if os.path.exists(
+                    os.path.join(
+                        SAVE_YOLO_MODEL_PATH, DEFAULT_TABLE_EXTRACTION_MODEL_NAME
+                    )
+                ):
+                    label_filepath = os.path.join(
+                        SAVE_YOLO_MODEL_PATH, DEFAULT_TABLE_EXTRACTION_LABELFILE_NAME
+                    )
+                    classes = model_label_conversion(label_filepath)
+                    yolo_model_path = os.path.join(
+                        SAVE_YOLO_MODEL_PATH, DEFAULT_TABLE_EXTRACTION_MODEL_NAME
+                    )
+                    load_table_model = models.get(
+                        model_arch,
+                        num_classes=len(classes),
+                        checkpoint_path=yolo_model_path,
+                    ).to(device)
+
+        except Exception as e:
+            print("load_model_files ::: Exception  ::: ", e)
+        return yolo_model_path, device, load_table_model
+
+    def validate_confidence_score(
+        self,
+        key_attributes,
+        classification_status,
+        classified_docs,
+        doc_type,
+        key_items_cs,
+    ):
+        status = None
+        for attribute_name, attribute in key_attributes.items():
+            if classification_status == "yes":
+                values = list(classified_docs.values())
+                are_values_same = all(val == values[0] for val in values)
+                if are_values_same:
+                    status = "submitted"
+                    if doc_type in attribute.get("cnn_models"):
+                        if attribute.get("attribute_cs") is not None:
+                            user_defined_cs = attribute.get("attribute_cs")
+                        else:
+                            user_defined_cs = 0
+                        pipeline_cs = key_items_cs[attribute_name]
+                        if int(user_defined_cs) > int(pipeline_cs):
+                            status = "unassigned"
+                            break
+
+                else:
+                    if doc_type in attribute.get("cnn_models") or doc_type is None:
+                        if attribute.get("attribute_cs") is not None:
+                            user_defined_cs = attribute.get("attribute_cs")
+                        else:
+                            user_defined_cs = 0
+                        pipeline_cs = key_items_cs[attribute_name]
+                        if int(pipeline_cs) >= int(user_defined_cs):
+                            status = "submitted"
+                        elif int(pipeline_cs) < int(user_defined_cs):
+                            status = "unassigned"
+                            break
+            else:
+                status = "submitted"
+                if attribute.get("attribute_cs") is not None:
+                    user_defined_cs = attribute.get("attribute_cs")
+                else:
+                    user_defined_cs = 0
+                pipeline_cs = key_items_cs[attribute_name]
+                if int(user_defined_cs) > int(pipeline_cs):
+                    status = "unassigned"
+                    break
+        return status
+
+    def split_image_path_pathlib(self, path):
+        image_extensions = {
+            '.jpg', '.jpeg', '.png', '.gif', '.bmp', '.tiff',
+            '.ico', '.jfif', '.svg', '.raw', '.heic', '.tif',
+        }
+        path_obj = Path(path)
+        if path_obj.suffix.lower() in image_extensions:
+            return str(path_obj.with_suffix(''))
+        return path
+
+    def image_size_reduse(self, dict_images, filtered_page_documents):
+        def compress_image(input_path, output_path, target_size_kb=400, min_quality=5, max_quality=50):
+            img = None
+            start_time = time.time()
+            try:
+                img = Image.open(input_path)
+                if img.mode in ("RGBA", "P"):
+                    img = img.convert("RGB")
+            except Exception as e:
+                print(f"[ERROR] Could not open image :: {input_path} :: {e}")
+                return False
+            lower_quality, upper_quality = min_quality, max_quality
+            best_quality, best_size = None, None
+            while lower_quality <= upper_quality:
+                mid_quality = (lower_quality + upper_quality) // 2
+                if time.time() - start_time > 10:
+                    print(f"[WARN] Timeout reached for {input_path}. Using fallback quality=25")
+                    best_quality = 25
+                    break
+                with io.BytesIO() as buffer:
+                    try:
+                        img.save(buffer, "WEBP", quality=mid_quality, optimize=False)
+                    except Exception as e:
+                        print(f"[ERROR] WEBP in-memory save failed at q={mid_quality}: {e}")
+                        return False
+                    current_size_kb = buffer.tell() / 1024
+                if current_size_kb <= target_size_kb:
+                    best_quality, best_size = mid_quality, current_size_kb
+                    lower_quality = mid_quality + 1
+                else:
+                    upper_quality = mid_quality - 1
+            try:
+                q = best_quality if best_quality is not None else 25
+                img.save(output_path, "WEBP", quality=q, optimize=False)
+                print(f"[OK] {input_path} → {output_path} :: q={q} :: size={best_size} KB")
+                return True
+            except Exception as e:
+                print(f"[ERROR] Final WEBP save failed :: {output_path} :: {e}")
+                return False
+
+        list_images = dict_images
+        if len(dict_images) == 1 and dict_images[0].lower().endswith('.tif'):
+            list_images = list(filtered_page_documents.values())
+        list_images = natsorted(list_images)
+        for page_document in list_images:
+            start_time = time.time()
+            file_path_webp = self.split_image_path_pathlib(page_document)
+            output_file = f"{file_path_webp}.webp"
+            success = compress_image(page_document, output_file)
+            print(f"Time Difference: {time.time() - start_time:.2f}s")
+            if success:
+                if os.path.exists(page_document):
+                    os.remove(page_document)
+                    print(f"[DEL] File '{page_document}' deleted.")
+                else:
+                    print(f"[WARN] File '{page_document}' does not exist.")
+            else:
+                print(f"[SKIP] Failed to compress '{page_document}'. Original preserved.")
+
+    def image_thumbnail_creation(self, list_image, max_size=(200, 200)):
+        try:
+            if len(list_image) != 0:
+                os.makedirs(os.path.join(os.path.dirname(list_image[0]), 'thumbnail'), exist_ok=True)
+                with Image.open(list_image[0]) as img:
+                    img.thumbnail(max_size)
+                    if img.mode == 'P':
+                        img = img.convert('RGB')
+                    img.save(
+                        f"{os.path.join(os.path.dirname(list_image[0]), 'thumbnail')}/thumbnail.jpg",
+                        "JPEG",
+                    )
+            else:
+                raise ValueError("The image list is empty. Please provide at least one image.")
+        except Exception as e:
+            print("error :: Thumbnail image was not provided :: ", e)
+
+    def run_batch_extraction(self):
+        is_global_model = self.batch_process.get("is_global_model", "no")
+        if self.batch_type == "llm_extraction":
+            is_global_model = "yes"
+            api_template = self.batch_process.get("extraction_model_id", "")
+            if api_template:
+                template_path = os.path.join(
+                    DOCUMENT_TEMPLATE_FOLDER, api_template.lower() + ".py"
+                )
+                if os.path.exists(template_path):
+                    print(f"[LLM] Using API-configured template: '{api_template}'")
+                else:
+                    print(
+                        f"[LLM] Template '{api_template}' not found at {template_path} "
+                        f"— falling back to 'Dynamic_LLM_Calling'"
+                    )
+                    self.batch_process["extraction_model_id"] = "Dynamic_LLM_Calling"
+            else:
+                print("[LLM] No extraction_model_id from API — using 'Dynamic_LLM_Calling'")
+                self.batch_process["extraction_model_id"] = "Dynamic_LLM_Calling"
+
+        # data_extraction (BERT/YOLO) is only needed for standard extraction
+        # without a global-model template; LLM templates don't need it.
+        if DocumentProcessing is None and is_global_model != "yes":
+            raise ImportError(
+                "[ERROR] data_extraction module is not available in cde-llm-engine.\n"
+                "  The cde-llm-engine container does not include data_extraction.py "
+                "(it requires BERT, YOLO, super-gradients which are not installed here).\n"
+                "  → For full field extraction (NER/BERT/YOLO tables), use cde_doc_processing instead.\n"
+                "  → If you want LLM-based extraction, use batch_type='llm_extraction'."
+            )
+        page_nums = []
+        # fetch attributes for this process
+        attributes = self.fetch_process_attributes()
+        if not attributes["key_value"] and not attributes["line_item"]:
+            if self.batch_type != "llm_extraction":
+                self.documents_status.append("failed")
+            else:
+                print("[LLM] No attributes from API — LLM template will infer fields from document.")
+        if attributes["key_value"] or attributes["line_item"] or self.batch_type == "llm_extraction":
+            documents = self.get_extraction_documents()
+            classified_docs = {}
+            cnn_model = []
+            pages = []
+            page_count = 0
+            if documents != [{}]:
+                for document in documents:
+                    if document.get("updated_classification_result"):
+                        doc_name = document.get("updated_classification_result")
+                        classified_docs.update(doc_name)
+            if attributes["key_value"] != {}:
+                for key in attributes["key_value"]:
+                    page_nums.append(
+                        attributes["key_value"][key].get("attribute_page_num")
+                    )
+                    if attributes["key_value"][key].get("cnn_models") != [""]:
+                        cnn_model.extend(attributes["key_value"][key].get("cnn_models"))
+            if attributes["line_item"] != {}:
+                for line in attributes["line_item"]:
+                    page_nums.append("all")
+                    if attributes["line_item"][line].get("cnn_models") != [""]:
+                        cnn_model.extend(
+                            attributes["line_item"][line].get("cnn_models")
+                        )
+            # Use DocumentProcessing only for standard extraction; LLM/global templates replace it below.
+            extraction_model = DocumentProcessing() if DocumentProcessing is not None else None
+            if is_global_model == "yes":
+                llm_load_start = time.time()
+                file_name = (
+                    self.batch_process.get("extraction_model_id")
+                ).lower() + ".py"
+                module_path = os.path.join(DOCUMENT_TEMPLATE_FOLDER, file_name)
+                module_name = self.batch_process.get("extraction_model_id")
+                spec = importlib.util.spec_from_file_location(module_name, module_path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                global_model = getattr(module, module_name)
+                extraction_model = global_model()
+                print(f"[TIMING] LLM model loading completed in {time.time() - llm_load_start:.2f}s")
+
+            # create OCR class object for text extractions
+            status = "success"
+            ocr_engine = self.batch_process.get("process_pipeline")
+            text_extraction = OcrPipeline(ocr_engine, status, self.batch_process)
+
+            # load all based model before processing all documents
+            model_load_start = time.time()
+            self.layoutlm_trained_models = self.get_yolo_trained_models(
+                process_id=self.batch_process.get("id")
+            )
+            (yolo_model_path, device, lineitem_model) = self.load_yolo_model_files()
+            print(f"[TIMING] Model loading completed in {time.time() - model_load_start:.2f}s")
+
+            # iterate all documents to process
+            processed_page_count = self.batch.get("processed_page_count")
+            is_preprocessing_enabled = self.batch_process.get("is_pre_processing")
+            for _, document in enumerate(natsorted(self.documents_path)):
+                # print(document, "document")
+                status = "success"
+                """
+                Convert document into separate pages and extract text if
+                document was not already processed by classification model
+                else load existing document images and text from S3
+                """
+                file_extension = document.split(".")[-1]
+                if file_extension.lower() in (
+                    "pdf",
+                    "jpeg",
+                    "png",
+                    "tif",
+                    "jpg",
+                    "tiff",
+                ):
+                    s_time = time.time()
+                    # if self.batch_type != "extraction":
+                    # convert document into images
+                    documents_path = document.replace(".", "_")
+                    pre_processing_start = time.time()
+                    pre_processing = DocumentPreProcessing(document)
+                    page_documents, page_mapping, status = (
+                        pre_processing.convert_document_to_pages(is_global_model,is_preprocessing_enabled)
+                    )  # noqa
+                    print(f"[TIMING] Preprocessing completed in {time.time() - pre_processing_start:.2f}s")
+                    processed_page_count += (
+                        1
+                        if file_extension.lower() not in ["pdf", "tif"]
+                        else len(page_documents)
+                    )
+                    if self.batch.get("total_process_page_count") is not None:
+                        if processed_page_count > self.batch.get("total_process_page_count"):
+                            status = "failed"
+                            self.document_page_count.append(len(page_documents))
+                    if status != "failed":
+                        filtered_page_documents, page_number_list = page_number(
+                            page_nums, page_mapping, documents_path
+                        )
+                        if not classified_docs:
+                            page_count = len(filtered_page_documents)
+                        if classified_docs:
+                            filtered_page_documents_dup = filtered_page_documents
+                            filtered_page_documents = {}
+                            for page, classified in classified_docs.items():
+                                if classified in cnn_model:
+                                    pages.append(documents_path + "/" + page)
+                            for i, j in filtered_page_documents_dup.items():
+                                if j in pages:
+                                    page_number_list.append(i)
+                                    filtered_page_documents[i] = j
+                            page_count = len(filtered_page_documents)
+                            if filtered_page_documents == {}:
+                                filtered_page_documents = filtered_page_documents_dup
+                                page_count = len(filtered_page_documents)
+                        if len(page_documents) <= 0:
+                            continue
+                        if (
+                            is_global_model == "yes"
+                            and self.batch_process.get("is_pre_processing").lower()
+                            == "yes"
+                        ):
+                            for idx, doc in filtered_page_documents.items():
+                                image = cv2.imread(doc)
+                                best_angle, rotated, byte_array_size = correct_skew(
+                                    image
+                                )
+                                if round(byte_array_size) > 8:
+                                    document_basename = os.path.basename(doc)
+                                    extension = document_basename.replace(
+                                        ".png", ".jpg"
+                                    )
+                                    doc_path = os.path.join(
+                                        "/".join(doc.split("/")[:-1]), extension
+                                    )
+                                else:
+                                    doc_path = doc
+                                cv2.imwrite(doc_path, rotated)
+
+                        # run OCR to extract text from document
+                        text_extraction.__init__(ocr_engine, status, self.batch_process)
+                        ocr_start_time = time.time()
+                        ocr_output_by_page = text_extraction.extract_text(
+                            document, page_number_list, filtered_page_documents  # noqa
+                        )  # noqa
+                        print(f"[TIMING] OCR extraction completed in {time.time() - ocr_start_time:.2f}s")
+                        status = text_extraction.status
+                        classification_status = self.batch_process.get("is_classification_model")
+                        if filtered_page_documents != {} and classified_docs != {}:
+                            filtered_documents = {
+                                key: value
+                                for key, value in filtered_page_documents.items()
+                                if value.lower().endswith((".png", ".jpeg", ".jpg"))
+                            }
+                            first_key = next(iter(filtered_documents))
+                            document_base_filename = filtered_documents[first_key].split("/")[-1]
+                            doc_type = classified_docs.get(document_base_filename)
+                        else:
+                            doc_type = None
+                        # run document processing
+                        extraction_model.init_document(
+                            document,
+                            page_documents,
+                            attributes,
+                            ocr_output_by_page,
+                            self.batch,
+                            self.classification_result,
+                            yolo_model_path,
+                            lineitem_model,
+                            device,
+                            classification_status,
+                            ocr_engine,
+                            filtered_page_documents,
+                            page_mapping,
+                            classified_docs,
+                            cnn_model,
+                            page_count,
+                            page_number_list,
+                            self.previous_page_mapping_data,
+                            self.previous_page_prediction,
+                            lineitem_model,
+                            status,
+                            self.documents_status,
+                            document,
+                        )
+                        if status != "failed":
+                            process_start_time = time.time()
+                            extraction_model.process_document()
+                            print(f"[TIMING] Extraction/model processing completed in {time.time() - process_start_time:.2f}s")
+                        if text_extraction.status == "failed":
+                            status = "failed"
+                        elif extraction_model.status == "failed":
+                            status = "failed"
+                        elif extraction_model.status == "submitted":
+                            status = "submitted"
+                        else:
+                            status = "unassigned"
+                    if status != "failed":
+                        key_attributes = attributes["key_value"]
+                        key_items_cs = extraction_model.key_items_cs
+                        status = self.validate_confidence_score(
+                            key_attributes,
+                            classification_status,
+                            classified_docs,
+                            doc_type,
+                            key_items_cs,
+                        )
+                        if status is None:
+                            status = "unassigned"
+                    # thumbnail + image compression before S3 upload
+                    self.image_thumbnail_creation(page_documents, max_size=(300, 300))
+                    self.image_size_reduse(page_documents, filtered_page_documents)
+                    # upload document and artifacts to s3
+                    self.upload_document_to_s3(document)
+                    program_execution_time(s_time, "Document processing")
+                    if (
+                        self.batch.get("process").get("process_type") == "redaction"
+                        and text_extraction.status == "failed"
+                    ):  # noqa
+                        data = {
+                            "process_id": self.batch_process.get("id"),
+                            "batch_id": self.batch.get("id"),
+                            "batch_sequence_id": self.batch.get("batch_sequence_id"),
+                            "redaction_status": status,
+                            "file_name": os.path.basename(document),
+                            "redaction_mask_points": {},
+                            "redaction_auto_red_pages": 0,
+                            "redaction_auto_red_masks": 0,
+                            "page_count": page_count if page_count else 1,
+                        }
+                        self.documents_status.append(status)
+                        print("redaction data ::: ", data)
+                        _ = save_document_result(data)  # noqa
+                    # save document result in DB
+                    if self.batch.get("process").get("process_type") == "extraction" or self.batch.get("process").get("process_type") == "llm_extraction":
+                        data = {
+                            "process_id": self.batch_process.get("id"),
+                            "batch_id": self.batch.get("id"),
+                            "batch_sequence_id": self.batch.get("batch_sequence_id"),
+                            "file_name": os.path.basename(document),
+                            "key_value_result": (
+                                extraction_model.key_items
+                                if hasattr(extraction_model, "key_items")
+                                else ""
+                            ),
+                            "line_items_result": (
+                                extraction_model.line_items
+                                if hasattr(extraction_model, "line_items")
+                                else ""
+                            ),
+                            "key_value_cs": (
+                                extraction_model.key_items_cs
+                                if hasattr(extraction_model, "key_items_cs")
+                                else ""
+                            ),
+                            "line_items_cs": (
+                                extraction_model.line_items_cs
+                                if hasattr(extraction_model, "line_items_cs")
+                                else ""
+                            ),
+                            "extraction_status": status,
+                            "quality_score": (
+                                extraction_model.quality_score
+                                if hasattr(extraction_model, "quality_score")
+                                else ""
+                            ),
+                            "page_count": page_count if page_count else 1,
+                            # "document_aht": round(e_time - s_time, 2)
+                        }
+                        self.documents_status.append(status)
+                        doc_name = document.split("/")[-1].split(".")[0]
+                        if page_documents != []:
+                            generate_log_json(
+                                page_documents[0], doc_name + "__extracted__", data
+                            )
+                        if documents == []:
+                            _ = save_document_result(data)
+                            print("save api success",data)
+                        else:
+                            # _ = update_document_result(data)
+                            print("save api error",data)
+                    # shutil.rmtree(document.replace(".", "_"))
+
+    def process_batch(self):
+        # start time
+        start_time = time.time()
+        batch_meta = {}
+        try:
+            # print("11111111111111111111111111")
+            # update batch status to in_progress
+            request_data = {"id": self.batch.get("id"), "batch_status": "processing"}
+
+            # self.update_batch_data(request_data)
+            # download valid documents for this batch
+            if self.batch_type in ("extraction", "llm_extraction"):
+                # download from S3 (uploaded by prior classification or direct upload)
+                self.download_batch_documents_s3()
+                if len(self.documents_path) <= 0:
+                    response = {
+                        "batch_status": "failed",
+                        "response_text": "No valid document found for processing.",
+                    }
+                    batch_meta.update(response)
+                    return
+            else:
+                # check document should be processed from ftp or aws
+                # if batch document_zip is false than download from ftp
+                if not self.batch.get("document_zip") and self.batch.get(
+                    "import_source"
+                ):
+                    # download from FTP location for first time
+                    ftp_response = self.download_batch_documents_ftp()
+                    print_logs("Download Documents", "From Import source", "FTP")
+                    # calculate process end time.
+                    if ftp_response.get("batch_status") == "failed":
+                        batch_meta.update(ftp_response)
+                        return
+                else:
+                    local_mode = os.environ.get("LOCAL", "false").lower() == "false"
+                    if local_mode:
+                        folder = "/tmp/1/"
+                        for filename in os.listdir(folder):
+                            file_path = folder + filename
+                            self.documents_path.append(file_path)
+                    else:
+                        # download zip/documents from S3 in production
+                        self.download_batch_zip_documents_s3()
+                    ftp_response = {
+                        "batch_status": "success",
+                        "response_text": "success",
+                    }
+            is_global_model = self.batch_process.get("is_global_model")
+            if is_global_model == "yes":
+                file_name = (
+                    self.batch_process.get("extraction_model_id")
+                ).lower() + ".py"
+                module_path = os.path.join(DOCUMENT_TEMPLATE_FOLDER, file_name)
+                module_name = self.batch_process.get("extraction_model_id")
+                spec = importlib.util.spec_from_file_location(module_name, module_path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                global_model = getattr(module, module_name)
+                extraction_model = global_model()
+                    # print_logs(
+                    #     "Download Documents",
+                    #     "ZIP Uploaded Manually",
+                    #     "Download From S3",
+                    # )
+                    # calculate process end time.
+            if len(self.documents_path) <= 0:
+                response = {
+                    "batch_status": "failed",
+                    "response_text": "No valid document found for processing.",
+                }
+                batch_meta.update(response)
+                return
+
+            # update batch modified date to avoid duplicate documents
+            request_data = {
+                "id": self.batch.get("id"),
+                "modified_at": datetime.now().timestamp(),
+            }
+            # self.update_batch_data(request_data)
+            self.run_batch_extraction()
+            # check if all the documents of this batch are processed
+            pending_documents = self.get_extraction_pending_documents()
+            batch_status = (
+                "completed" if len(pending_documents) <= 0 else "partial_completed"
+            )
+            if self.document_page_count != [] and "failed" in self.documents_status:
+                response = {
+                    "batch_status": "failed",
+                    "response_text": "Current Package page count limit exceeded."
+                                    "Upgrade License to process more pages.",
+                }
+                batch_meta.update(response)
+                return
+            if "failed" in self.documents_status:
+                batch_status = "failed"
+                batch_meta.update({"batch_status": batch_status})
+
+            # delete uploaded zip file from s3 bucket if status is "completed"
+            if batch_status == "completed":
+                try:
+                    bucket_name = BATCH_ARTIFACTS_S3_BUCKET
+                    bucket_key_source = (
+                        SCHEMA
+                        + "/"
+                        + str(self.batch_process.get("id"))
+                        + "/"
+                        + str(self.batch.get("batch_sequence_id"))
+                        + "/"
+                    )  # noqa
+                    file = self.batch.get("input_file_name")
+                    delete_file = bucket_key_source + file
+                    response = self.s3_client.delete_object(
+                        Bucket=bucket_name, Key=delete_file
+                    )
+                    if response["ResponseMetadata"]["HTTPStatusCode"] == 204:
+                        print("Successfully deleted uploaded zip file in s3 bucket")
+                    else:
+                        print("Error in deleting uploaded zip file in s3 bucket")
+                except Exception as e:
+                    print(e)
+                    print("Unable to delete uploaded zip file")
+
+            batch_meta.update({"batch_status": batch_status})
+
+        except Exception as e:
+            print("Process Batch :: Exception :: ", e)
+            batch_meta.update({"batch_status": "failed", "response_text": str(e)})
+        finally:
+            # remove batch documents from tmp table after processing
+            self.remove_batch_tmp_documents()
+
+            # update final batch meta informationdocuments_path
+            batch_meta.update({"id": self.batch.get("id")})
+            # self.update_batch_data(batch_meta)
+            # calculate process end time.
+            program_execution_time(start_time, "Batch process")
+
+
+# ── Reusable HTTP session (module-level — reused across warm Lambda invocations) ──
+_http_session = requests.Session()
+
+
+def _run_batch(batch_id, process_id, batch_type, local_mode, force_run=False):
+    """
+    Core batch processing logic shared by the Lambda handler and the CLI entry point.
+    Returns a dict with at minimum {"batch_status": ..., "batch_id": ...}.
+    Never calls sys.exit() — raises or returns on error.
+    """
+    print(f"[START] batch_id={batch_id} process_id={process_id} "
+          f"batch_type={batch_type} LOCAL={local_mode}")
+
+    # ── Fetch batch from API ───────────────────────────────────────────────────
+    url = os.path.join(BACKEND_API_ENDPOINT, "document/batch/view",
+                       str(batch_id), str(process_id))
+    print(f"[API] Fetching batch from: {url}")
+    try:
+        resp = _http_session.get(
+            url=url,
+            headers={"Authorization": f"Token {API_TOKEN}"},
+            timeout=30,
+        )
+        print(f"[API] Response status: {resp.status_code}")
+        if resp.status_code != 200:
+            msg = f"API returned {resp.status_code}: {resp.text[:300]}"
+            print(f"[ERROR] {msg}")
+            return {"batch_status": "failed", "batch_id": batch_id, "error": msg}
+        batch = resp.json()
+    except Exception as e:
+        print(f"[ERROR] API call failed: {e}")
+        return {"batch_status": "failed", "batch_id": batch_id, "error": str(e)}
+
+    if not batch:
+        msg = "API returned empty response. Check batch_id/process_id."
+        print(f"[ERROR] {msg}")
+        return {"batch_status": "failed", "batch_id": batch_id, "error": msg}
+
+    # ── Batch status check ────────────────────────────────────────────────────
+    print(f"[API] batch_status={batch.get('batch_status')}")
+    allowed_statuses = ["provisioning", "partial_completed", "completed", "queued"]
+    if not force_run and batch.get("batch_status") not in allowed_statuses:
+        msg = (f"Batch status is '{batch.get('batch_status')}' "
+               f"— must be one of {allowed_statuses}. Set FORCE_RUN=true to bypass.")
+        print(f"[ERROR] {msg}")
+        return {"batch_status": "failed", "batch_id": batch_id, "error": msg}
+    if force_run and batch.get("batch_status") not in allowed_statuses:
+        print(f"[WARN] FORCE_RUN=true — bypassing status check "
+              f"(status='{batch.get('batch_status')}')")
+
+    # ── Run batch ─────────────────────────────────────────────────────────────
+    print(f"[RUN] Starting batch processing (force_run={force_run})...")
+    if local_mode:
+        print("[MODE] Running in LOCAL mode with batch_processing_local.BatchProcessing")
+        from batch_processing_local import BatchProcessing as LocalBatchProcessing
+        bp = LocalBatchProcessing(batch, batch_type)
+    else:
+        print("[MODE] Running in PRODUCTION mode with batch_processing.BatchProcessing")
+        bp = BatchProcessing(batch, batch_type)
+
+    bp.process_batch()
+    return {"batch_status": "completed", "batch_id": batch_id,
+            "process_id": process_id, "batch_type": batch_type}
+
+
+# ── Lambda handler ─────────────────────────────────────────────────────────────
+
+def handler(event, context):
+    """
+    AWS Lambda entry point.
+
+    Supported invocation formats:
+      Direct invoke:  {"batch_id": "7", "process_id": "2231", "batch_type": "llm_extraction"}
+      SQS trigger:    {"Records": [{"body": "{\"batch_id\": \"7\", ...}"}]}
+      Warmup ping:    {"action": "warmup"}
+                      {"source": "aws.events"}  (EventBridge scheduled rule)
+    """
+    # ── Warmup / keep-warm ping ────────────────────────────────────────────────
+    action = event.get("action", "")
+    source = event.get("source", "")
+    if action == "warmup" or source in ("aws.events", "serverless-plugin-warmup"):
+        print("[Lambda] Warmup ping received — instance is warm.")
+        return {"statusCode": 200, "body": {"status": "warm"}}
+
+    # ── Unwrap SQS Records if present ─────────────────────────────────────────
+    if "Records" in event:
+        try:
+            body = event["Records"][0].get("body", "{}")
+            params = json.loads(body) if isinstance(body, str) else body
+        except (json.JSONDecodeError, IndexError, KeyError) as e:
+            print(f"[ERROR] Failed to parse SQS record body: {e}")
+            return {"statusCode": 400, "body": {"error": f"Invalid SQS body: {e}"}}
+    else:
+        params = event
+
+    # ── Extract parameters (event overrides env vars) ─────────────────────────
+    batch_id   = str(params.get("batch_id")   or os.environ.get("batch_id",   ""))
+    process_id = str(params.get("process_id") or os.environ.get("process_id", ""))
+    batch_type = str(params.get("batch_type") or os.environ.get("batch_type", "extraction"))
+    force_run  = str(params.get("force_run")  or os.environ.get("FORCE_RUN",  "false")).lower() == "true"
+    # Lambda always runs in production mode (LOCAL=false)
+    local_mode = os.environ.get("LOCAL", "false").lower() == "true"
+
+    if not batch_id or not process_id:
+        msg = "batch_id and process_id are required (pass in event or set as env vars)"
+        print(f"[ERROR] {msg}")
+        return {"statusCode": 400, "body": {"error": msg}}
+
+    # ── Run ───────────────────────────────────────────────────────────────────
+    try:
+        result = _run_batch(batch_id, process_id, batch_type, local_mode, force_run)
+        status_code = 200 if result.get("batch_status") != "failed" else 500
+        return {"statusCode": status_code, "body": result}
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return {
+            "statusCode": 500,
+            "body": {"batch_status": "failed", "batch_id": batch_id, "error": str(e)},
+        }
+
+
+# ── Local CLI entry point ──────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    main_start_time = time.time()
+    print(f" main calling time: {time.time() - main_start_time:.2f}s")
+    from dotenv import load_dotenv
+    load_dotenv()
+    # BEDROCK_REGION = self.get_parameter("CDE_BEDROCK_REGION")
+    API_KEY = "KEWHIHJHuhbbjUBHBBuubVOJqM1s" 
+    BEDROCK_REGION = "us-west-2"
+    batch_id   = os.environ.get("batch_id")
+    process_id = os.environ.get("process_id")
+    batch_type = os.environ.get("batch_type", "extraction")
+    local_mode = os.environ.get("LOCAL", "false").lower() == "true"
+    force_run  = os.environ.get("FORCE_RUN", "false").lower() == "true"
+
+    if not batch_id or not process_id:
+        print("[ERROR] batch_id or process_id not set in .env")
+        exit(1)
+
+    result = _run_batch(batch_id, process_id, batch_type, local_mode, force_run)
+    if result.get("batch_status") == "failed":
+        print(f"[FAILED] {result.get('error', 'unknown error')}")
+        exit(1)
